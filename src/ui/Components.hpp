@@ -1,5 +1,6 @@
 #pragma once
 #include "plugin.hpp"
+#include <atomic>
 #include <functional>
 
 // ---------------------------------------------------------------------------
@@ -193,6 +194,8 @@ struct Encoder : widget::OpaqueWidget {
 	std::function<void(int)> onTurn;
 	float dragAccum = 0.f;
 	float angle = 0.f;
+	// Detents turned from outside (MIDI), which only need to be shown.
+	std::atomic<int>* externalSpin = nullptr;
 
 	Encoder() {
 		fb = new widget::FramebufferWidget;
@@ -212,6 +215,12 @@ struct Encoder : widget::OpaqueWidget {
 	}
 
 	void turn(int d) {
+		rotate(d);
+		if (onTurn)
+			onTurn(d);
+	}
+
+	void rotate(int d) {
 		angle += d * 2.f * M_PI / DETENTS;
 		Vec c = box.size.div(2);
 		tw->identity();
@@ -219,8 +228,15 @@ struct Encoder : widget::OpaqueWidget {
 		tw->rotate(angle);
 		tw->translate(c.neg());
 		fb->setDirty();
-		if (onTurn)
-			onTurn(d);
+	}
+
+	void step() override {
+		if (externalSpin) {
+			int d = externalSpin->exchange(0);
+			if (d)
+				rotate(d);
+		}
+		OpaqueWidget::step();
 	}
 
 	void onDragStart(const DragStartEvent& e) override {
