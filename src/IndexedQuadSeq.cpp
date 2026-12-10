@@ -107,6 +107,15 @@ struct IndexedQuadSeq : Module {
 	std::atomic<int> leftTurns{0};
 	std::atomic<int> rightTurns{0};
 	std::atomic<bool> loadDemoRequested{false};
+
+	// MIDI control of the two encoders with relative ("binary offset") CC messages:
+	// 65 is one detent clockwise, 63 one detent anticlockwise, 66 two, and so on.
+	// A binding is channel * 128 + CC number, or -1 when unassigned.
+	midi::InputQueue encoderMidi;
+	std::atomic<int> encoderCc[2];
+	std::atomic<int> encoderLearn{-1};
+	// Detents received over MIDI, only used to rotate the knobs on screen.
+	std::atomic<int> encoderSpin[2];
 	// MIDI import: the UI thread builds the sequence here, the audio thread swaps it in.
 	iqs::Sequence importBuffer;
 	std::atomic<bool> importRequested{false};
@@ -141,6 +150,10 @@ struct IndexedQuadSeq : Module {
 
 	IndexedQuadSeq() {
 		config(PARAMS_LEN, INPUTS_LEN, OUTPUTS_LEN, LIGHTS_LEN);
+		for (int i = 0; i < 2; i++) {
+			encoderCc[i] = -1;
+			encoderSpin[i] = 0;
+		}
 		for (int f = 0; f < NUM_SEQUENCER_FOCUS; f++)
 			configButton(FOCUS_PARAM + f, string::f("%s focus", FOCUS_NAMES[f]));
 		configSwitch(TABLE_PARAM, 0.f, 2.f, TABLE_POS_A, "Table", {"B", "Reference", "A"});
@@ -329,6 +342,7 @@ struct IndexedQuadSeq : Module {
 			// Switch positions: 0 real-time, 1 step, 2 alter.
 			engine.setRecordInputs(rec, clamp(ctrl->switches[expander::SWITCH_RECORD_MODE], 0, 2));
 		}
+		processEncoderMidi(args.frame);
 		engine.turnLeft(leftTurns.exchange(0));
 		engine.turnRight(rightTurns.exchange(0));
 
@@ -414,8 +428,39 @@ struct IndexedQuadSeq : Module {
 		rightExpander.module->leftExpander.requestMessageFlip();
 	}
 
+	void processEncoderMidi(int64_t frame) {
+		midi::Message msg;
+		while (encoderMidi.tryPop(&msg, frame)) {
+			if (msg.getStatus() != 0xb)
+				continue;
+			int binding = msg.getChannel() * 128 + msg.getNote();
+			int detents = msg.getValue() - 64;
+			int learn = encoderLearn.load();
+			if (learn >= 0) {
+				// Only small steps count, so that touching a fader or an absolute
+				// knob while learning doesn't capture it.
+				if (detents != 0 && std::abs(detents) <= 8) {
+					if (encoderCc[1 - learn] == binding)
+						encoderCc[1 - learn] = -1;
+					encoderCc[learn] = binding;
+					encoderLearn = -1;
+				}
+				continue;
+			}
+			for (int i = 0; i < 2; i++) {
+				if (encoderCc[i] != binding)
+					continue;
+				(i == 0 ? leftTurns : rightTurns) += detents;
+				encoderSpin[i] += detents;
+			}
+		}
+	}
+
 	json_t* dataToJson() override {
 		json_t* rootJ = json_object();
+		json_object_set_new(rootJ, "encoderMidi", encoderMidi.toJson());
+		json_object_set_new(rootJ, "encoderLeftCc", json_integer(encoderCc[0]));
+		json_object_set_new(rootJ, "encoderRightCc", json_integer(encoderCc[1]));
 		json_object_set_new(rootJ, "sequence", iqs::sequenceToJson(engine.live));
 		// Saved slots only; templates have negative slot numbers (see Snapshots.hpp).
 		json_t* snapshotsJ = json_array();
@@ -449,6 +494,12 @@ struct IndexedQuadSeq : Module {
 	}
 
 	void dataFromJson(json_t* rootJ) override {
+		if (json_t* midiJ = json_object_get(rootJ, "encoderMidi"))
+			encoderMidi.fromJson(midiJ);
+		if (json_t* ccJ = json_object_get(rootJ, "encoderLeftCc"))
+			encoderCc[0] = (int) json_integer_value(ccJ);
+		if (json_t* ccJ = json_object_get(rootJ, "encoderRightCc"))
+			encoderCc[1] = (int) json_integer_value(ccJ);
 		iqs::sequenceFromJson(engine.live, json_object_get(rootJ, "sequence"));
 		engine.snapshots.clear();
 		json_t* snapshotsJ = json_object_get(rootJ, "snapshots");
@@ -697,6 +748,26 @@ struct IndexedQuadSeqWidget : ModuleWidget {
 			[m](int mode) { m->engine.tr.resetMode = mode; }));
 		menu->addChild(createMenuItem("Import MIDI file...", "", [m]() { m->importMidi(); }));
 		menu->addChild(createMenuItem("Load example sequence", "", [m]() { m->loadDemoRequested = true; }));
+
+		menu->addChild(new MenuSeparator);
+		menu->addChild(createMenuLabel("Encoder MIDI (relative CC)"));
+		menu->addChild(createSubmenuItem("MIDI input", "", [m](Menu* sub) {
+			appendMidiMenu(sub, &m->encoderMidi);
+		}));
+		for (int i = 0; i < 2; i++) {
+			std::string side = i == 0 ? "left" : "right";
+			int binding = m->encoderCc[i];
+			std::string status = m->encoderLearn == i ? "turn a knob..."
+				: binding < 0 ? ""
+				: string::f("ch %d CC %d", binding / 128 + 1, binding % 128);
+			menu->addChild(createMenuItem("Learn " + side + " encoder", status,
+				[m, i]() { m->encoderLearn = i; }));
+		}
+		menu->addChild(createMenuItem("Clear encoder MIDI", "", [m]() {
+			m->encoderLearn = -1;
+			m->encoderCc[0] = -1;
+			m->encoderCc[1] = -1;
+		}));
 	}
 
 	void addFocus(int focus, float buttonX, float ledX, float y) {
@@ -712,6 +783,10 @@ struct IndexedQuadSeqWidget : ModuleWidget {
 			if (m)
 				(m->*turns) += d;
 		};
+		if (m) {
+			int side = turns == &IndexedQuadSeq::leftTurns ? 0 : 1;
+			e->externalSpin = &m->encoderSpin[side];
+		}
 		addChild(e);
 	}
 
